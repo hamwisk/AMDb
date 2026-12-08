@@ -1,11 +1,10 @@
 # ui/search_criteria.py
-import os
 from datetime import datetime
 
+from config.paths import CONFIG_FILE
 from config.config_handler import ConfigHandler
 from db.database_operations import get_all_languages_and_countries
 
-CONFIG_FILE = os.path.expanduser("~/.config/amdb/config.ini")
 
 
 class SearchToolboxHandler:
@@ -122,7 +121,7 @@ class SearchToolboxHandler:
                 criteria['range_min'] = self.ui.minrange_edit.value()
                 criteria['range_max'] = self.ui.maxrange_edit.value()
         elif not self.ui.year_radio.isChecked() and not self.ui.decade_radio.isChecked():
-            if self.ui.minrange_edit.value() == 1880 and self.ui.maxrange_edit.value() == datetime.now().year:
+            if self.ui.minrange_edit.value() in (1878, 1880) and self.ui.maxrange_edit.value() == datetime.now().year:
                 pass
             else:
                 if self.ui.minrange_edit.value() == self.ui.maxrange_edit.value():
@@ -150,6 +149,31 @@ class SearchToolboxHandler:
             criteria['keywords_included'] = keywords_included
 
         return criteria
+
+    def restore(self, criteria):
+        ui = self.ui
+        for key, edit in (("title", ui.title_edit), ("director", ui.director_edit), ("actors", ui.actor_edit)):
+            edit.setText(criteria.get(key, "") if isinstance(criteria.get(key), str) else "")
+        ui.watched_checkBox.setChecked(criteria.get("watched") != 0)
+        ui.unwatched_checkBox.setChecked(criteria.get("watched") != 1)
+        if isinstance(criteria.get("rating"), int):
+            ui.rating_select.setValue(criteria["rating"])
+        for key, combo in (("language", ui.language_edit), ("country", ui.country_edit)):
+            value = criteria.get(key)
+            if isinstance(value, str) and combo.findText(value) >= 0:
+                combo.setCurrentText(value)
+        for key, widget in (("selected_rated", ui.mparating_list), ("genres_included", ui.genre_include),
+                            ("genres_excluded", ui.genre_exclude)):
+            values = criteria.get(key, [])
+            if isinstance(values, list):
+                for index in range(widget.count()):
+                    item = widget.item(index)
+                    item.setSelected(item.text() in values)
+        minimum = criteria.get("year", criteria.get("range_min"))
+        maximum = criteria.get("year", criteria.get("range_max"))
+        if isinstance(minimum, int) and isinstance(maximum, int) and 1878 <= minimum <= maximum <= datetime.now().year:
+            ui.minrange_edit.setValue(minimum)
+            ui.maxrange_edit.setValue(maximum)
 
     def clear_basic_filter_section(self):
         self.ui.actor_edit.clear()

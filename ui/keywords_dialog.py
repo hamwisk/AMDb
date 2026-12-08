@@ -1,10 +1,10 @@
 # ui/keywords_dialog.py
-import os
 
 from PyQt5 import QtGui
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QDialog
 
+from config.paths import asset_path
 from db.database_operations import get_keywords, keywords_update
 from ui.ui_keywords_dialog import Ui_Form
 
@@ -21,7 +21,7 @@ class KeywordsDialog(QDialog):
         self.movie_id = movie_id
 
         icon = QtGui.QIcon()
-        icon.addPixmap(QtGui.QPixmap(os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")))
+        icon.addPixmap(QtGui.QPixmap(asset_path("amdb.ico")))
         self.setWindowIcon(icon)
 
         # Connect the add_keyword button to the add_keyword method

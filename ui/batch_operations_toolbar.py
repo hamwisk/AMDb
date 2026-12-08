@@ -31,7 +31,6 @@ class BatchOperationsToolbar(QtWidgets.QWidget):
         self.ui.pushButton_2.clicked.connect(self.cancel_selection)
 
         # Connect the selected items list
-        self.ui.selected_movies.disconnect()
         self.ui.selected_movies.clicked.connect(self.handle_deselect_movie)
 
         # Connect confirm button to execute batch operations

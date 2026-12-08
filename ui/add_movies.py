@@ -1,8 +1,8 @@
-import os
 
 from PyQt5 import QtGui, QtWidgets, QtCore
 from PyQt5.QtWidgets import QDialog, QMessageBox
 
+from config.paths import asset_path
 from ui.ui_add_movies import Ui_add_movies_dialog
 
 
@@ -32,7 +32,7 @@ class AddMoviesUI(QDialog):
         self.ui.setupUi(self)
 
         icon = QtGui.QIcon()
-        icon.addPixmap(QtGui.QPixmap(os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")))
+        icon.addPixmap(QtGui.QPixmap(asset_path("amdb.ico")))
         self.setWindowIcon(icon)
 
         # Populate and connect itemSelectionChanged for each list widget

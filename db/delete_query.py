@@ -5,7 +5,9 @@ from PyQt5 import QtGui
 from PyQt5.QtWidgets import QMessageBox, QCheckBox, QVBoxLayout, QDialog, QLabel, QPushButton, QDialogButtonBox
 from send2trash import send2trash
 
-from db.database_operations import get_full_movie_data, u_delete, path_verify, get_movies_titles_and_paths
+from config.paths import asset_path
+from config.logger import log_warning
+from db.database_operations import u_delete, get_movies_titles_and_paths
 
 
 def is_safe_to_delete_folder(folder_path, movie_title):
@@ -16,9 +18,20 @@ def is_safe_to_delete_folder(folder_path, movie_title):
     return True
 
 
+def move_to_trash(path, parent=None):
+    try:
+        send2trash(path)
+    except OSError as error:
+        log_warning("Could not move %s to the trash: %s", path, error)
+        QMessageBox.warning(parent, "File could not be moved to trash",
+                            f"The catalogue entry was removed, but this path could not be moved to trash:\n{path}")
+        return False
+    return True
+
+
 def delete_folder_and_close(dialog, parent_folder):
-    send2trash(parent_folder)
-    dialog.accept()
+    if move_to_trash(parent_folder, dialog):
+        dialog.accept()
 
 
 def confirm_delete_folder(folder_path):
@@ -27,7 +40,7 @@ def confirm_delete_folder(folder_path):
     layout = QVBoxLayout()
 
     # Set the icon
-    icon_path = os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")
+    icon_path = asset_path("amdb.ico")
     icon = QtGui.QIcon()
     icon.addPixmap(QtGui.QPixmap(icon_path))
     dialog.setWindowIcon(icon)
@@ -59,11 +72,15 @@ def confirm_delete_folder(folder_path):
 
 
 def dialog_delete(movie_id, title):
-    movie_data = get_full_movie_data(movie_id)
+    movies = get_movies_titles_and_paths([movie_id])
+    if not movies:
+        QMessageBox.warning(None, "Delete unavailable", "The movie could not be found in the catalogue.")
+        return False
+    _, _, path = movies[0]
     msgBox = QMessageBox()
 
     # Set the icon
-    icon_path = os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")
+    icon_path = asset_path("amdb.ico")
     icon = QtGui.QIcon()
     icon.addPixmap(QtGui.QPixmap(icon_path))
     msgBox.setWindowIcon(icon)
@@ -88,8 +105,7 @@ def dialog_delete(movie_id, title):
     checkBoxFolder.stateChanged.connect(update_file_checkbox)
 
     # Add checkboxes to the message box if the file exists
-    exists, path = path_verify(movie_id)
-    if exists:
+    if path and os.path.isfile(path):
         msgBox.layout().addWidget(checkBoxFile)
         msgBox.layout().addWidget(checkBoxFolder)
 
@@ -98,20 +114,18 @@ def dialog_delete(movie_id, title):
 
     if reply == QMessageBox.Yes:
         # Remove database entry
-        u_delete(movie_id, title)
+        if not u_delete(movie_id, title):
+            QMessageBox.warning(None, "Delete failed", "AMDb could not remove this catalogue entry. See the log.")
+            return False
 
         # If checkbox exists and is checked, delete the parent folder
         if checkBoxFolder.isChecked():
-            parent_folder = os.path.dirname(path)
-            if is_safe_to_delete_folder(parent_folder, title):
-                send2trash(parent_folder)
-            else:
-                # Display the folder name and list all the files within the folder and prompt user to confirm delete
-                confirm_delete_folder(parent_folder)
+            trash_movie_folder(path, title)
         # If checkbox exists and is checked, delete the file from hard drive
         elif checkBoxFile.isChecked():
-            send2trash(path)
+            move_to_trash(path)
         return True
+    return False
 
 
 class DeletionOptionsDialog(QDialog):
@@ -144,7 +158,7 @@ class DeletionOptionsDialog(QDialog):
         layout.addWidget(self.buttonBox)
 
         self.setLayout(layout)
-        icon_path = os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")
+        icon_path = asset_path("amdb.ico")
         self.setWindowIcon(QtGui.QIcon(icon_path))
 
     def update_checkboxes(self):
@@ -164,31 +178,36 @@ class DeletionOptionsDialog(QDialog):
         return 1
 
 
+def trash_movie_folder(path, title):
+    parent_folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isfile(path):
+        return
+    if is_safe_to_delete_folder(parent_folder, title):
+        move_to_trash(parent_folder)
+    else:
+        confirm_delete_folder(parent_folder)
+
+
 def batch_delete(movie_ids):
     dialog = DeletionOptionsDialog()
-    if dialog.exec_() == QDialog.Accepted:
-        deletion_level = dialog.get_selection()
+    if dialog.exec_() != QDialog.Accepted:
+        return None
 
-        # Fetch movie titles and paths in a single query
-        movies_data = get_movies_titles_and_paths(movie_ids)
+    deletion_level = dialog.get_selection()
+    movies_data = get_movies_titles_and_paths(movie_ids) or []
+    failed = len(set(movie_ids)) - len(movies_data)
+    for movie_id, title, path in movies_data:
+        if not u_delete(movie_id, title):
+            failed += 1
+            continue
+        if not path or not os.path.isfile(path):
+            continue
+        if deletion_level == 3:
+            trash_movie_folder(path, title)
+        elif deletion_level == 2:
+            move_to_trash(path)
 
-        for movie_data in movies_data:
-            movie_id, title, path = movie_data
-
-            # Remove database entry
-            u_delete(movie_id, title)
-
-            # If level 3, delete the parent folder
-            if deletion_level == 3:
-                parent_folder = os.path.dirname(path)
-                if os.path.exists(parent_folder):
-                    if is_safe_to_delete_folder(parent_folder, title):
-                        send2trash(parent_folder)
-                    else:
-                        confirm_delete_folder(parent_folder)
-            # If level 2, delete the file from hard drive
-            elif deletion_level == 2:
-                if os.path.isfile(path):
-                    send2trash(path)
-        return deletion_level
-    return None
+    if failed:
+        QMessageBox.warning(None, "Catalogue deletion incomplete",
+                            f"{failed} catalogue entries could not be removed. See the log.")
+    return deletion_level

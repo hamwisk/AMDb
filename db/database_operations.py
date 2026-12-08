@@ -6,21 +6,25 @@ from datetime import datetime
 import json
 import re
 
+from config.paths import asset_path
 from config.logger import log_error, log_info, log_warning
+from db.posters import remove_cached_poster, save_poster
 
-database_path = os.path.expanduser("~/.local/share/amdb/assets/movies.db")
+database_path = asset_path("movies.db")
 
 
 def log_error_with_context(context, error_message):
     log_error(f"{context}: {error_message}")
 
 @contextmanager
-def get_db_connection():
+def get_db_connection(*, raise_errors=False):
     conn = None
     try:
         conn = sqlite3.connect(database_path)
         yield conn
     except sqlite3.Error as e:
+        if raise_errors or conn is None:
+            raise
         log_error(f"Database connection error: {e}")
     finally:
         if conn:
@@ -70,83 +74,93 @@ def rating_percent(ratings):
                 rottentomatoes_percent = rating_value
     return imdb_percent, metacritic_percent, rottentomatoes_percent
 
-def add_new_movie(movie_data, poster_path, path):
-    try:
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
+class DuplicateMoviePath(ValueError):
+    pass
 
-            # Extract ratings
-            imdb_rating, rottentomatoes_rating, metacritic_rating = rating_percent(movie_data.get('Ratings', []))
 
-            # Calculate average rating
-            ratings = [r for r in [imdb_rating, rottentomatoes_rating, metacritic_rating] if r is not None]
-            average_rating = int(sum(ratings) / len(ratings)) if ratings else None
+def add_new_movie(movie_data, poster_path, path, parts=()):
+    with get_db_connection(raise_errors=True) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        paths = (path, *parts)
+        placeholders = ','.join('?' for _ in paths)
+        if fetch_one(cursor, f"""
+            SELECT 1 FROM movies WHERE path IN ({placeholders})
+            UNION ALL
+            SELECT 1 FROM movie_parts WHERE file_path IN ({placeholders})
+            LIMIT 1
+        """, paths + paths):
+            raise DuplicateMoviePath("A selected file is already in the catalogue.")
 
-            # Insert into movies table
-            last_inserted_row_id = insert_with_commit(cursor, '''
-                INSERT INTO movies (imdb_id, title, year, rated, released, runtime, plot, plot_toggle, awards, 
-                imdb_rating, rotten_tomatoes_rating, metacritic_rating, type, production, poster_path, path, 
-                watched, u_rate, last_verified, has_parts, average_rating)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                movie_data.get('imdbID', ''),
-                movie_data.get('Title', ''),
-                movie_data.get('Year', None),
-                get_or_create_id(cursor, 'ratings', 'rating', movie_data.get('Rated', '')),
-                movie_data.get('Released', ''),
-                movie_data.get('Runtime', ''),
-                movie_data.get('Plot', ''),
-                0,
-                movie_data.get('Awards', ''),
-                imdb_rating,
-                rottentomatoes_rating,
-                metacritic_rating,
-                movie_data.get('Type', ''),
-                movie_data.get('Production', ''),
-                poster_path,
-                path,
-                0,
-                0,
-                datetime.now().strftime('%Y-%m-%d'),
-                0,
-                average_rating
-            ))
-            last_inserted_row_id = cursor.lastrowid
+        # Extract ratings
+        imdb_rating, rottentomatoes_rating, metacritic_rating = rating_percent(movie_data.get('Ratings', []))
 
-            # Insert into related tables
-            related_tables = {
-                'Genre': ('movie_genres', 'genres', 'genre', 'genre_id'),
-                'Language': ('movie_languages', 'languages', 'language', 'language_id'),
-                'Country': ('movie_countries', 'countries', 'country', 'country_id'),
-                'Director': ('movie_directors', 'directors', 'name', 'director_id'),
-                'Writer': ('movie_writers', 'writers', 'name', 'writer_id'),
-                'Actors': ('movie_actors', 'actors', 'name', 'actor_id')
-            }
+        # Calculate average rating
+        ratings = [r for r in [imdb_rating, rottentomatoes_rating, metacritic_rating] if r is not None]
+        average_rating = int(sum(ratings) / len(ratings)) if ratings else None
 
-            for key, (movie_table, main_table, column, fk_column) in related_tables.items():
-                for item in movie_data.get(key, '').split(', '):
-                    item_id = get_or_create_id(cursor, main_table, column, item)
-                    execute_query(cursor, f'''
-                        INSERT INTO {movie_table} (movie_id, {fk_column})
-                        VALUES (?, ?)
-                    ''', (last_inserted_row_id, item_id))
+        # Insert into movies table
+        last_inserted_row_id = insert_with_commit(cursor, '''
+            INSERT INTO movies (imdb_id, title, year, rated, released, runtime, plot, plot_toggle, awards,
+            imdb_rating, rotten_tomatoes_rating, metacritic_rating, type, production, poster_path, path,
+            watched, u_rate, last_verified, has_parts, average_rating)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            movie_data.get('imdbID', ''),
+            movie_data.get('Title', ''),
+            movie_data.get('Year', None),
+            get_or_create_id(cursor, 'ratings', 'rating', movie_data.get('Rated', '')),
+            movie_data.get('Released', ''),
+            movie_data.get('Runtime', ''),
+            movie_data.get('Plot', ''),
+            0,
+            movie_data.get('Awards', ''),
+            imdb_rating,
+            rottentomatoes_rating,
+            metacritic_rating,
+            movie_data.get('Type', ''),
+            movie_data.get('Production', ''),
+            poster_path,
+            path,
+            0,
+            0,
+            datetime.now().strftime('%Y-%m-%d'),
+            int(bool(parts)),
+            average_rating
+        ))
 
-            conn.commit()
-            log_info(f"Successfully added movie: {movie_data.get('Title', '')}")
-            return last_inserted_row_id
-    except sqlite3.Error as e:
-        log_error_with_context("add_new_movie", f"Failed to add movie {movie_data.get('Title', '')}. Error: {e}")
+        # Insert into related tables
+        related_tables = {
+            'Genre': ('movie_genres', 'genres', 'genre', 'genre_id'),
+            'Language': ('movie_languages', 'languages', 'language', 'language_id'),
+            'Country': ('movie_countries', 'countries', 'country', 'country_id'),
+            'Director': ('movie_directors', 'directors', 'name', 'director_id'),
+            'Writer': ('movie_writers', 'writers', 'name', 'writer_id'),
+            'Actors': ('movie_actors', 'actors', 'name', 'actor_id')
+        }
 
-def add_series_parts(movie_id, parts):
-    try:
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            for part_path in parts:
-                cursor.execute("INSERT INTO movie_parts (movie_id, file_path) VALUES (?, ?)",
-                               (movie_id, part_path.strip()))
-            conn.commit()
-    except sqlite3.Error as e:
-        log_error_with_context("add_series_parts", f"Failed to add series part(s). Error: {e}")
+        for key, (movie_table, main_table, column, fk_column) in related_tables.items():
+            for item in movie_data.get(key, '').split(', '):
+                item_id = get_or_create_id(cursor, main_table, column, item)
+                execute_query(cursor, f'''
+                    INSERT INTO {movie_table} (movie_id, {fk_column})
+                    VALUES (?, ?)
+                ''', (last_inserted_row_id, item_id))
+
+        cursor.executemany(
+            "INSERT INTO movie_parts (movie_id, file_path) VALUES (?, ?)",
+            [(last_inserted_row_id, part) for part in parts],
+        )
+    log_info("Successfully added movie: %s", movie_data.get("Title", ""))
+    return last_inserted_row_id
+
+
+def movies_missing_posters():
+    with get_db_connection(raise_errors=True) as connection:
+        rows = connection.execute("SELECT id, title, year, poster_path FROM movies ORDER BY title").fetchall()
+    return [(movie_id, title, year) for movie_id, title, year, poster in rows
+            if not poster or not os.path.isfile(poster)]
+
 
 def get_movies(details, keywords, tab, limit, offset, sort_method, descending, fields='all'):
     try:
@@ -522,10 +536,10 @@ def update_poster_paths():
         with get_db_connection() as conn:
             cursor = conn.cursor()
             rows = fetch_all(cursor, '''SELECT poster_path FROM movies''')
-            correct_path = os.path.expanduser("~/.local/share/amdb/assets/posters")
+            correct_path = asset_path("posters")
             for row in rows:
                 current_path = row[0]
-                if not current_path.startswith(correct_path):
+                if current_path and os.path.dirname(current_path) != correct_path:
                     file_name = os.path.basename(current_path)
                     updated_path = os.path.join(correct_path, file_name)
                     execute_query(cursor, '''UPDATE movies SET poster_path = ? WHERE poster_path = ?''',
@@ -535,31 +549,27 @@ def update_poster_paths():
     except sqlite3.Error as e:
         log_error_with_context("update_poster_paths", f"Failed to update poster paths: {e}")
 
-def u_watch(movie_id):
+def u_watch(movie_id, watched):
     try:
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            execute_query(cursor, '''
-                    UPDATE movies
-                    SET watched = CASE watched WHEN 0 THEN 1 ELSE 0 END
-                    WHERE id = ?
-                ''', (movie_id,))
-            conn.commit()
-    except sqlite3.Error as e:
-        log_error_with_context("u_watch", f"Failed to update watched status: {e}")
+        with get_db_connection(raise_errors=True) as conn, conn:
+            return conn.execute(
+                "UPDATE movies SET watched = ? WHERE id = ?", (int(watched), movie_id)
+            ).rowcount == 1
+    except sqlite3.Error as error:
+        log_error("Could not save watched status for movie %s: %s", movie_id, error, exc_info=True)
+        return False
+
 
 def u_rate(movie_id, u_rating):
     try:
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            execute_query(cursor, '''
-                    UPDATE movies
-                    SET u_rate = ?
-                    WHERE id = ?
-                ''', (u_rating, movie_id))
-            conn.commit()
-    except sqlite3.Error as e:
-        log_error_with_context("u_rate", f"Failed to update AMDb rating: {e}")
+        with get_db_connection(raise_errors=True) as conn, conn:
+            return conn.execute(
+                "UPDATE movies SET u_rate = ? WHERE id = ?", (u_rating, movie_id)
+            ).rowcount == 1
+    except sqlite3.Error as error:
+        log_error("Could not save personal rating for movie %s: %s", movie_id, error, exc_info=True)
+        return False
+
 
 def b_watch(movie_ids, watched):
     try:
@@ -594,6 +604,8 @@ def path_verify(movie_id):
             if not result:
                 return False, None
             path, has_parts = result
+            if not path:
+                return False, None
             if not os.path.exists(path):
                 file_path = search_for_file(os.path.basename(path))
                 if file_path:
@@ -623,26 +635,41 @@ def path_verify(movie_id):
         log_error_with_context("path_verify", f"Failed to verify filepath: {e}")
         return False, None
 
-def u_delete(movie_id, title=None):
-    if title is None:
-        movie_data = get_movies_titles_and_paths(movie_id)
-        title = movie_data[1]
-
+def replace_movie_poster(movie_id, image_data):
+    new_path = save_poster(image_data)
     try:
-        with get_db_connection() as conn:
+        with get_db_connection(raise_errors=True) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT poster_path FROM movies WHERE id = ?", (movie_id,)).fetchone()
+            if row is None:
+                raise LookupError("This movie is no longer in the catalogue.")
+            old_path = row[0]
+            conn.execute("UPDATE movies SET poster_path = ? WHERE id = ?", (new_path, movie_id))
+            still_used = conn.execute(
+                "SELECT 1 FROM movies WHERE poster_path = ? LIMIT 1", (old_path,)
+            ).fetchone()
+    except (sqlite3.Error, LookupError):
+        remove_cached_poster(new_path)
+        raise
+    if not still_used:
+        remove_cached_poster(old_path)
+    return new_path
+
+
+def u_delete(movie_id, title=None):
+    try:
+        with get_db_connection(raise_errors=True) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            conn.execute('BEGIN')
-
-            poster_path = fetch_one(cursor, '''SELECT poster_path FROM movies WHERE id=?''', (movie_id,))[0]
-            count = fetch_one(cursor, "SELECT COUNT(*) FROM movies WHERE poster_path = ? AND id != ?",
-                              (poster_path, movie_id))[0]
-
-            if count == 0 and poster_path:
-                if os.path.exists(poster_path):
-                    os.remove(poster_path)
-                    log_info(f"Poster file for {title} deleted.")
-                else:
-                    log_warning(f"Poster file for {title} not found: {poster_path}")
+            movie = fetch_one(cursor, "SELECT title, poster_path FROM movies WHERE id = ?", (movie_id,))
+            if movie is None:
+                log_warning("Movie %s was already absent from the catalogue", movie_id)
+                return False
+            stored_title, poster_path = movie
+            shared_poster = fetch_one(
+                cursor, "SELECT 1 FROM movies WHERE poster_path = ? AND id != ? LIMIT 1",
+                (poster_path, movie_id),
+            )
 
             related_tables = [
                 ("movie_keywords", "keyword_id", "keywords"),
@@ -668,14 +695,19 @@ def u_delete(movie_id, title=None):
                 for orphaned_id in orphaned_ids:
                     execute_query(cursor, f'''DELETE FROM {main_table} WHERE id=?''', (orphaned_id,))
 
+            execute_query(cursor, "DELETE FROM alias_titles WHERE movie_id=?", (movie_id,))
             execute_query(cursor, '''DELETE FROM movie_parts WHERE movie_id=?''', (movie_id,))
             execute_query(cursor, '''DELETE FROM movies WHERE id=?''', (movie_id,))
 
-            conn.commit()
-            log_info(f"Movie: {title} removed from the database")
-    except sqlite3.Error as e:
-        log_error_with_context("u_delete", f"Failed to delete movie: {e}")
-        conn.rollback()
+    except sqlite3.Error as error:
+        log_error("Failed to delete movie %s: %s", movie_id, error, exc_info=True)
+        return False
+
+    if not shared_poster:
+        remove_cached_poster(poster_path)
+    log_info("Movie: %s removed from the database", title or stored_title)
+    return True
+
 
 def u_plot(movie_id, plot_tog):
     try:

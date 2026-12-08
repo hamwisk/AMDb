@@ -1,17 +1,16 @@
 import os
-import os
 import re
-import subprocess
-import tempfile
 import textwrap
+from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
-from PyQt5.QtCore import Qt, pyqtSignal, QUrl
-from PyQt5.QtGui import QImage, QPainter, QDesktopServices
-from PyQt5.QtWidgets import QMainWindow, QDialog, QWidget
+from PyQt5.QtCore import Qt, pyqtSignal, QSignalBlocker, QSize, QUrl
+from PyQt5.QtGui import QColor, QImage, QPainter, QDesktopServices
+from PyQt5.QtWidgets import QMessageBox, QMainWindow, QDialog, QPushButton, QWidget
 
-from db.API_request import get_tt_data
-from db.database_operations import u_rate, u_plot, update_movies, get_full_movie_data, get_movie_parts, get_keywords
+from config.paths import asset_path
+from db.API_request import MetadataError, get_tt_data
+from db.database_operations import u_rate, u_plot, update_movies, get_full_movie_data, get_keywords, u_watch
 from ui.ui_movie_details import Ui_movie_details_dialog
 
 
@@ -27,38 +26,74 @@ def wrap_title(title, year=None, max_width=36):
 
 
 class CustomProgressBar(QWidget):
-    def __init__(self, rating, crit, movie_id=None, movie_slug=None, movie_year=None):
+    BADGES = {
+        "imdb": ("IMDb", "IMDb", "#8a6200"),
+        "rt": ("RT", "Rotten Tomatoes", "#bc3939"),
+        "mc": ("MC", "Metacritic", "#307c65"),
+        "amdb": ("AMDb", "Your AMDb rating", "#386ea7"),
+    }
+
+    def __init__(self, rating, crit, movie_id=None, movie_slug=None):
         super().__init__()
-        self.rating = rating
-        self.crit = crit
+        self.rating = rating or 0
+        self.crit = crit.lower()
         self.movie_id = movie_id
         self.movie_slug = movie_slug
-        self.movie_year = movie_year
-        self.setGeometry(0, 0, 50, 50)
-        self.setWindowTitle('Custom Progress Bar')
+        self.badge, full_name, self.badge_color = self.BADGES[self.crit]
+        self.setAccessibleName(full_name)
+        self.setToolTip(full_name)
+        if self.crit != "amdb":
+            self.setCursor(Qt.PointingHandCursor)
 
-        icons_path = os.path.expanduser("~/.local/share/amdb/assets/icons/")
-        icon_path_c = f"{icons_path}{crit}_logo.png"
-        icon_path_g = f"{icons_path}{crit}_logo_grey.png"
-        self.colour = QImage(icon_path_c)
-        self.greyed = QImage(icon_path_g)
-        self.setCursor(Qt.PointingHandCursor)  # Change cursor to hand to indicate clickable
-        self.show()
+        self.colour = QImage(asset_path(f"icons/{self.crit}_logo.png"))
+        self.greyed = QImage(asset_path(f"icons/{self.crit}_logo_grey.png"))
+        if self.crit == "amdb" and self.colour.isNull():
+            self.colour = QImage(asset_path("icons/AMDb_logo.png"))
+            self.greyed = QImage(asset_path("icons/AMDb_logo_grey.png"))
+
+    def sizeHint(self):
+        return QSize(48, 48)
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.drawImage(0, 0, self.greyed)
-        height = self.colour.height()
-        visible_height = int(height * (self.rating / 100.0))
-        transparent_image = QImage(self.colour.size(), QImage.Format_ARGB32)
-        transparent_image.fill(Qt.transparent)
-        painter_colored = QPainter(transparent_image)
-        painter_colored.drawImage(0, height - visible_height, self.colour, 0, height - visible_height,
-                                  self.colour.width(), visible_height)
-        painter_colored.end()
-        painter.drawImage(0, 0, transparent_image)
-        painter.end()
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            if self.colour.isNull():
+                self.draw_badge(painter)
+                return
+
+            size = self.colour.size().scaled(self.size(), Qt.KeepAspectRatio)
+            target = QtCore.QRect(QtCore.QPoint(), size)
+            target.moveCenter(self.rect().center())
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            if not self.greyed.isNull():
+                painter.drawImage(target, self.greyed)
+            height = round(target.height() * self.rating / 100)
+            painter.setClipRect(target.left(), target.bottom() - height + 1, target.width(), height)
+            painter.drawImage(target, self.colour)
+        finally:
+            painter.end()
+
+    def draw_badge(self, painter):
+        box = QtCore.QRect(0, 0, min(self.width(), 86), min(self.height(), 40)).adjusted(2, 1, -2, -1)
+        if box.isEmpty():
+            return
+        box.moveCenter(self.rect().center())
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#3d424a"))
+        painter.drawRoundedRect(box, 5, 5)
+        height = round(box.height() * self.rating / 100)
+        painter.save()
+        painter.setClipRect(box.left(), box.bottom() - height + 1, box.width(), height)
+        painter.setBrush(QColor(self.badge_color))
+        painter.drawRoundedRect(box, 5, 5)
+        painter.restore()
+        font = painter.font()
+        font.setBold(True)
+        font.setPointSize(10)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(box.adjusted(0, 1, 0, 1), Qt.AlignCenter, self.badge)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -84,6 +119,7 @@ class CustomProgressBar(QWidget):
 
 class MovieDetailsDialog(QMainWindow, Ui_movie_details_dialog):
     watched_state_changed = pyqtSignal(int, bool)
+    poster_changed = pyqtSignal()
 
     def __init__(self, movie_id, parent=None):
         super(MovieDetailsDialog, self).__init__(parent)
@@ -98,9 +134,12 @@ class MovieDetailsDialog(QMainWindow, Ui_movie_details_dialog):
 
         self.setupUi(self)
         icon = QtGui.QIcon()
-        icon.addPixmap(QtGui.QPixmap(os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")))
+        icon.addPixmap(QtGui.QPixmap(asset_path("amdb.ico")))
         self.setWindowIcon(icon)
         self.setWindowTitle(self.title)
+        self.poster_button = QPushButton()
+        self.poster_button.clicked.connect(self.edit_poster)
+        self.gridLayout_2.addWidget(self.poster_button, 3, 1)
         self.populate_movie_details()
 
     def populate_movie_details(self):
@@ -134,76 +173,90 @@ class MovieDetailsDialog(QMainWindow, Ui_movie_details_dialog):
                                self.title.replace(' ', '_').lower())  # Generate slug with underscores
         movie_slug_mc = re.sub(r'[^\w-]', '', self.title.replace(' ', '-').lower())
 
-        if self.imdb_rating:
+        if self.imdb_rating is not None:
             rating = self.imdb_rating/10
             self.label_imdb.setText(f"'{rating}/10'")
             progress_bar = CustomProgressBar(self.imdb_rating, 'imdb', movie_id=self.imdb_id)
             self.gridLayout_3.addWidget(progress_bar, 0, 0, 1, 1)
-        if self.rotten_tomatoes_rating:
+        if self.rotten_tomatoes_rating is not None:
             self.label_rt.setText(f"'{self.rotten_tomatoes_rating}%'")
             progress_bar = CustomProgressBar(self.rotten_tomatoes_rating, 'rt', movie_slug=movie_slug_rt)
             self.gridLayout_3.addWidget(progress_bar, 0, 1, 1, 1)
-        if self.metacritic_rating:
+        if self.metacritic_rating is not None:
             self.label_mc.setText(f"'{self.metacritic_rating}/100'")
             progress_bar = CustomProgressBar(self.metacritic_rating, 'mc', movie_slug=movie_slug_mc)
             self.gridLayout_3.addWidget(progress_bar, 0, 2, 1, 1)
 
         self.movie_language.setText(self.languages.replace(",", ", "))
         self.movie_country.setText(self.countries.replace(",", ", "))
-        self.movie_poster.setPixmap(QtGui.QPixmap(self.poster_path))
+        self.refresh_poster()
 
         self.play_movie.clicked.connect(lambda: self.play())
         self.watched_movie.setChecked(bool(self.watched))
-        self.watched_movie.stateChanged.connect(lambda: self.set_watched())
+        self.watched_movie.toggled.connect(self.set_watched)
         self.toggle_plot.clicked.connect(lambda: self.set_plot())
-        self.rate_movie.setEnabled(bool(self.watched))
-        self.rate_movie.clicked.connect(lambda: self.set_rating())
+        self.rate_movie.clicked.connect(self.set_rating)
+        self.rating_badge = CustomProgressBar(self.amdb_rating, "amdb")
+        self.gridLayout_3.addWidget(self.rating_badge, 0, 3, 1, 1)
+        self.refresh_user_rating()
 
-        if self.watched:
-            self.label_amdb.setText(f"'{self.amdb_rating}%'")
-            progress_bar = CustomProgressBar(self.amdb_rating, 'amdb')
-            progress_bar.setObjectName("amdb_rating")
-            self.gridLayout_3.addWidget(progress_bar, 0, 3, 1, 1)
+    def refresh_poster(self):
+        poster = QtGui.QPixmap(self.poster_path or "")
+        if poster.isNull():
+            self.movie_poster.setText("No poster")
+            self.movie_poster.setAlignment(Qt.AlignCenter)
+        else:
+            self.movie_poster.setPixmap(poster.scaled(300, 455, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.poster_button.setText("Add poster" if self.poster_is_missing() else "Change poster")
+
+    def poster_is_missing(self):
+        poster = self.movie_poster.pixmap()
+        return (poster is None or poster.isNull()
+                or Path(self.poster_path or "").name == "tt_0000000.png")
+
+    def edit_poster(self):
+        from ui.poster_dialog import PosterDialog
+
+        dialog = PosterDialog([(self.movie_id, self.title, self.year)], self, missing=self.poster_is_missing())
+        dialog.exec_()
+        if self.movie_id in dialog.saved:
+            self.poster_path = dialog.saved[self.movie_id]
+            self.refresh_poster()
+            self.poster_changed.emit()
+        dialog.deleteLater()
 
     def play(self):
-        if self.has_parts:
-            part_paths = get_movie_parts(self.movie_id)
+        from ui.playback import play_movie
+        play_movie(self, self.movie_id, self.path, self.has_parts)
 
-            # Create a temporary playlist file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".m3u") as playlist_file:
-                playlist_file.write(f"{self.path}\n".encode("utf-8"))
-                for part_path in part_paths:
-                    playlist_file.write(f"{part_path}\n".encode("utf-8"))
-                playlist_path = playlist_file.name
+    def set_watched(self, watched):
+        if not u_watch(self.movie_id, watched):
+            with QSignalBlocker(self.watched_movie):
+                self.watched_movie.setChecked(bool(self.watched))
+            QMessageBox.warning(self, "Watched status could not be saved", "See the AMDb log.")
+            return
+        self.watched = watched
+        self.refresh_user_rating()
+        self.watched_state_changed.emit(self.movie_id, watched)
 
-            # Launch the media player with the playlist
-            print(playlist_path)
-            subprocess.Popen(['xdg-open', playlist_path])
-        else:
-            subprocess.Popen(['xdg-open', self.path])
+    def refresh_user_rating(self):
+        self.rate_movie.setEnabled(bool(self.watched))
+        self.rating_badge.setVisible(bool(self.watched))
+        self.label_amdb.setText(f"{self.amdb_rating or 0}%" if self.watched else "")
+        self.rating_badge.set_rating(self.amdb_rating or 0)
 
-    def set_watched(self):
-        self.watched = self.watched_movie.isChecked()
-        self.watched_state_changed.emit(self.movie_id, self.watched)
-        self.rate_movie.setEnabled(self.watched)
-
-    def set_rating(self, movie):
-        dialog = RatingDialog(self)
-        if dialog.exec_() == QDialog.Accepted:
-            user_rating = dialog.get_rating()
-            u_rate(movie[0], user_rating)
-            self.label_amdb.setText(f"'{user_rating}%'")
-
-            # Find and remove the existing CustomProgressBar widget by its object name
-            existing_widget = self.findChild(CustomProgressBar, "amdb_rating")
-            if existing_widget is not None:
-                self.gridLayout_3.removeWidget(existing_widget)
-                existing_widget.deleteLater()
-
-            # Add the new CustomProgressBar widget
-            progress_bar = CustomProgressBar(user_rating, 'amdb')
-            progress_bar.setObjectName("amdb_rating")
-            self.gridLayout_3.addWidget(progress_bar, 0, 3, 1, 1)
+    def set_rating(self):
+        dialog = RatingDialog(initial_rating=self.amdb_rating or 0, parent=self)
+        accepted = dialog.exec_() == QDialog.Accepted
+        user_rating = dialog.get_rating()
+        dialog.deleteLater()
+        if not accepted:
+            return
+        if not u_rate(self.movie_id, user_rating):
+            QMessageBox.warning(self, "Rating could not be saved", "See the AMDb log.")
+            return
+        self.amdb_rating = user_rating
+        self.refresh_user_rating()
 
     def set_plot(self):
         if self.plot_toggle == 1:
@@ -218,8 +271,12 @@ class MovieDetailsDialog(QMainWindow, Ui_movie_details_dialog):
                 self.movie_plot.setText(f"<b>Long Plot:</b></p><p>{self.long_plot}")
             else:
                 # Condition: User asks to show long plot, long plot needs to be downloaded
-                new_movie_data = get_tt_data(tt_code=self.imdb_id, long_plot=1)
-                if new_movie_data:
+                try:
+                    new_movie_data = get_tt_data(tt_code=self.imdb_id, long_plot=1)
+                except MetadataError as error:
+                    QMessageBox.warning(self, "Plot lookup failed", str(error))
+                    return
+                if new_movie_data.get("Plot"):
                     self.movie_plot.setText(f"<b>Long Plot:</b></p><p>{new_movie_data['Plot']}")
                     movie_ids = [self.movie_id]
                     details = {"long_plot": new_movie_data['Plot']}
@@ -231,10 +288,10 @@ class MovieDetailsDialog(QMainWindow, Ui_movie_details_dialog):
 
 
 class RatingDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, initial_rating, parent=None):
         super(RatingDialog, self).__init__(parent)
         self.setupUi()
-        self.rating = 50  # Default rating
+        self.update_widgets(initial_rating)
 
     def setupUi(self):
         self.setObjectName("Dialog")
@@ -270,7 +327,7 @@ class RatingDialog(QDialog):
         self.buttonBox.rejected.connect(self.reject)
         QtCore.QMetaObject.connectSlotsByName(self)
 
-        self.customProgressBar = CustomProgressBar(self.spinBox.value(), 'AMDb')
+        self.customProgressBar = CustomProgressBar(self.spinBox.value(), 'amdb')
         self.customProgressBar.setObjectName("amdb_rating")
         self.gridLayout_2.addWidget(self.customProgressBar)
 

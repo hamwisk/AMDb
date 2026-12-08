@@ -6,9 +6,11 @@ from datetime import datetime
 from PyQt5 import QtGui
 from PyQt5.QtCore import pyqtSlot, pyqtSignal
 from PyQt5.QtGui import QPixmap
-from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel, QLineEdit, QPushButton, QFileDialog
+from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel, QLineEdit, QPushButton
 
+from config.paths import asset_path
 from config.logger import log_info, log_warning
+from ui.file_picker import choose_file
 
 
 class FixPathDialog(QDialog):
@@ -21,7 +23,7 @@ class FixPathDialog(QDialog):
         self.broken_path = None
         self.line_edit = None
         self.movie_id = movie_id
-        self.database_path = os.path.expanduser("~/.local/share/amdb/assets/movies.db")
+        self.database_path = asset_path("movies.db")
         self.init_ui()
 
     def init_ui(self):
@@ -29,7 +31,7 @@ class FixPathDialog(QDialog):
 
         self.setWindowTitle(f"Correct Movie Path for {movie_data[0]}")
         icon = QtGui.QIcon()
-        icon.addPixmap(QtGui.QPixmap(os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")))
+        icon.addPixmap(QtGui.QPixmap(asset_path("amdb.ico")))
         self.setWindowIcon(icon)
 
         layout = QVBoxLayout()
@@ -81,8 +83,9 @@ class FixPathDialog(QDialog):
     @pyqtSlot()
     def select_path(self):
         open_folder = os.path.expanduser("~")
-        new_path, _ = QFileDialog.getOpenFileName(
-            self, 'Select Movie File', open_folder, 'Video Files (*.mp4 *.mkv *.avi);;All Files (*)'
+        new_path = choose_file(
+            self, "Select Movie File", open_folder,
+            (("Video Files", "*.mp4 *.mkv *.avi"), ("All Files", "*")),
         )
         if new_path:
             self.line_edit.setText(new_path)

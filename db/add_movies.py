@@ -4,9 +4,9 @@ import difflib
 import os
 import re
 
-from PyQt5.QtWidgets import QFileDialog
-
 from db.database_operations import path_check, get_movie_parts
+from ui.file_picker import choose_folder, pick_start_directory
+from config.logger import log_warning
 
 
 def clean_folder_name(folder_name):
@@ -33,7 +33,16 @@ def extract_year_from_name(file_name):
 def extract_movie_details(self, extensions):
     current_year = datetime.datetime.now().year
     movie_extensions = [ext.strip() for ext in extensions.split(',')]  # Get list of movie extensions
-    folder_path = QFileDialog.getExistingDirectory(self, 'Select Folder', os.path.expanduser("~"))  # Open folder dialog
+    config = getattr(self, "config_handler", None)
+    if config is None:
+        folder_path = choose_folder(self, "Select Folder")
+    else:
+        folder_path = choose_folder(self, "Select Folder", pick_start_directory(config, "movie_folder"))
+        if folder_path:
+            try:
+                config.set_config_option("Folders", "movie_folder", folder_path)
+            except OSError as error:
+                log_warning("Could not remember movie folder: %s", error)
 
     if not folder_path:
         return [], [], [], [], []  # Return empty lists if no folder selected

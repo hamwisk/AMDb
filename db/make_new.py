@@ -1,39 +1,37 @@
-import os
+import shutil
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
-from PyQt5 import QtGui
-from PyQt5.QtCore import pyqtSlot
-from PyQt5.QtWidgets import QApplication, QPushButton, QLabel, QVBoxLayout, QDialog
+from PyQt5.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QVBoxLayout
 
-from config.logger import log_info
+from config.logger import log_error, log_info
+from config.paths import asset_path
 
 
 def db_connect():
-    # Connect to the SQLite database
-    db_path = os.path.expanduser("~/.local/share/amdb/assets/movies.db")
-    conn = sqlite3.connect(db_path)
-    return conn
+    return sqlite3.connect(asset_path("movies.db"))
 
-def drop_all_tables():
-    # Connect to the SQLite database
-    conn = db_connect()
-    cursor = conn.cursor()
-
-    # Query to get the names of all tables
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence';")
-    tables = cursor.fetchall()
-
-    # Drop each table
-    for table in tables:
-        table_name = table[0]
-        drop_table_sql = f"DROP TABLE IF EXISTS {table_name};"
-        cursor.execute(drop_table_sql)
-
-    # Commit changes and close the connection
-    conn.commit()
-    conn.close()
 
 def create_tables():
+    with closing(db_connect()) as conn, conn:
+        conn.execute("BEGIN")
+        create_schema(conn)
+
+
+def reset_tables():
+    with closing(db_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
+        ).fetchall()
+        for (name,) in tables:
+            quoted = name.replace('"', '""')
+            conn.execute(f'DROP TABLE "{quoted}"')
+        create_schema(conn)
+
+
+def create_schema(conn):
     # SQL commands to create tables with constraints and optimizations
     sql_commands = [
         """CREATE TABLE movies (
@@ -176,91 +174,74 @@ def create_tables():
         """CREATE INDEX idx_movie_genres_genre_id ON movie_genres (genre_id);"""
     ]
 
-    conn = db_connect()
-    cursor = conn.cursor()
-
-    # Execute each SQL command
     for command in sql_commands:
-        cursor.execute(command)
-
-    # Commit changes and close the connection
-    conn.commit()
-    conn.close()
+        conn.execute(command)
 
 
-@pyqtSlot()
-def reset_amdb():
-    # Perform a full reset of all data
-    confirm_dialog = QDialog()
-    confirm_dialog.setWindowTitle("Reset Database")
-    icon_path = os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")
-    icon = QtGui.QIcon()
-    icon.addPixmap(QtGui.QPixmap(icon_path))
-    confirm_dialog.setWindowIcon(icon)
+def clear_downloaded_posters():
+    cache = Path(asset_path("posters"))
+    if cache.is_symlink() or cache.parent.is_symlink():
+        raise OSError("The poster cache is linked to another folder.")
+    failures = 0
+    if cache.exists():
+        for entry in cache.iterdir():
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    entry.unlink()
+                else:
+                    shutil.rmtree(entry)
+            except OSError as error:
+                failures += 1
+                log_error("Could not remove cached poster %s: %s", entry, error)
+    return failures
 
-    layout = QVBoxLayout()
 
-    label = QLabel("This will reset all AMDb data.")
-    continue_button = QPushButton("Continue")  # Sends signal to worker to stop
-    cancel_button = QPushButton("Cancel")
+def reset_amdb(parent):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Reset Database")
+    layout = QVBoxLayout(dialog)
+    label = QLabel("Resetting will remove all movies, watched status, and personal ratings from AMDb.")
+    label.setWordWrap(True)
     layout.addWidget(label)
-    layout.addWidget(continue_button)
-    layout.addWidget(cancel_button)
+    posters = QCheckBox("Also clear downloaded posters")
+    layout.addWidget(posters)
 
-    confirm_dialog.setLayout(layout)
+    buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+    confirm = buttons.addButton("Reset Database", QDialogButtonBox.DestructiveRole)
+    confirm.clicked.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    buttons.button(QDialogButtonBox.Cancel).setDefault(True)
+    buttons.button(QDialogButtonBox.Cancel).setFocus()
+    layout.addWidget(buttons)
+    accepted = dialog.exec_() == QDialog.Accepted
+    clear_posters = posters.isChecked()
+    dialog.deleteLater()
+    if not accepted:
+        return False
 
-    # Connect buttons to their respective functions
-    continue_button.clicked.connect(lambda: show_final_warning(confirm_dialog))
-    cancel_button.clicked.connect(confirm_dialog.reject)
+    config = getattr(parent, "config_handler", None)
+    if config and config.get_config_option("Backup", "before_replace", "False") == "True":
+        from db.impex import automatic_backup
+        if not automatic_backup(parent):
+            return False
 
-    # Execute the dialog
-    confirm_dialog.exec_()
+    try:
+        reset_tables()
+    except sqlite3.Error:
+        log_error("Could not reset the AMDb database", exc_info=True)
+        QMessageBox.warning(parent, "Database reset failed", "AMDb could not reset the database. See the AMDb log.")
+        return False
 
-
-@pyqtSlot()
-def show_final_warning(parent_dialog):
-    # Close the initial dialog
-    parent_dialog.accept()
-
-    # Create the final warning dialog
-    final_warning_dialog = QDialog()
-    final_warning_dialog.setWindowTitle("Final Warning")
-    icon_path = os.path.expanduser("~/.local/share/amdb/assets/amdb.ico")
-    icon = QtGui.QIcon()
-    icon.addPixmap(QtGui.QPixmap(icon_path))
-    final_warning_dialog.setWindowIcon(icon)
-
-    layout = QVBoxLayout()
-
-    label = QLabel("This action will drop all SQL tables and re-make them. Are you sure you want to proceed?")
-    proceed_button = QPushButton("Proceed")
-    cancel_button = QPushButton("Cancel")
-    layout.addWidget(label)
-    layout.addWidget(QLabel("Please confirm your action:"))  # Offset the button positions
-    layout.addWidget(proceed_button)
-    layout.addWidget(cancel_button)
-
-    final_warning_dialog.setLayout(layout)
-
-    # Connect buttons to their respective functions
-    proceed_button.clicked.connect(lambda: perform_reset(final_warning_dialog))
-    cancel_button.clicked.connect(final_warning_dialog.reject)
-
-    # Position the final warning dialog offset from the first one
-    screen_geometry = QApplication.desktop().screenGeometry()
-    final_warning_dialog.move(screen_geometry.width() // 2 - 100, screen_geometry.height() // 2 - 100)
-
-    # Execute the dialog
-    final_warning_dialog.exec_()
-
-
-@pyqtSlot()
-def perform_reset(dialog):
-    # Here, add the actual reset logic
-    # For example, clear the database or reset application settings
-    log_info("Resetting data...")  # Replace this with actual reset code
-    drop_all_tables()
-    create_tables()
-    log_info("SQL tables reset")
-    # Close the dialog after performing the reset
-    dialog.accept()
+    log_info("AMDb database reset")
+    if clear_posters:
+        try:
+            failures = clear_downloaded_posters()
+        except OSError:
+            log_error("Could not clear the AMDb poster cache", exc_info=True)
+            failures = 1
+        if failures:
+            QMessageBox.warning(parent, "Poster cleanup incomplete",
+                                "The database was reset, but some downloaded posters could not be cleared. See the AMDb log.")
+        else:
+            log_info("AMDb downloaded posters cleared")
+    return True

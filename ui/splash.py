@@ -1,9 +1,9 @@
 # ui/splash.py
-import os
 
 from PyQt5 import QtGui, QtCore
 from PyQt5.QtWidgets import QMainWindow, QApplication
 
+from config.paths import asset_path
 from ui.ui_splash import Ui_SplashScreen
 
 
@@ -20,10 +20,9 @@ class Splash(QMainWindow):
         # Set the window flag to stay on top
         self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)
 
-        splash_path = os.path.expanduser("~/.local/share/amdb/assets/splash.png")
+        splash_path = asset_path("splash.png")
         self.ui.splash_image.setPixmap(QtGui.QPixmap(splash_path))
 
-        self.show()
         self.center()
 
     def center(self):

@@ -1,5 +1,9 @@
 # config/config_handler.py
 import configparser
+from copy import deepcopy
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 class ConfigHandler:
@@ -18,13 +22,28 @@ class ConfigHandler:
             return default if default is not None else None
 
     def save_config(self):
-        # Write the updated configuration to the file
-        with open(self.config_file, 'w') as config_file:
-            self.config.write(config_file)
+        self._write(self.config)
+
+    def _write(self, config):
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", dir=Path(self.config_file).parent, delete=False) as output:
+                temporary = Path(output.name)
+                config.write(output)
+            os.replace(temporary, self.config_file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def set_config_options(self, sections):
+        updated = deepcopy(self.config)
+        for section, options in sections.items():
+            if not updated.has_section(section):
+                updated.add_section(section)
+            for option, value in options.items():
+                updated.set(section, option, str(value).replace("%", "%%"))
+        self._write(updated)
+        self.config = updated
 
     def set_config_option(self, section, option, value):
-        # Set a configuration option in the specified section
-        if not self.config.has_section(section):
-            self.config.add_section(section)
-        self.config.set(section, option, str(value))
-        self.save_config()
+        self.set_config_options({section: {option: value}})

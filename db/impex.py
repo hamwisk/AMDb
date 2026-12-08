@@ -1,154 +1,153 @@
-# db/impex.py
 import configparser
 import os
 import shutil
+import sqlite3
 import zipfile
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from PyQt5.QtWidgets import QFileDialog, QMessageBox
+from PyQt5.QtWidgets import QMessageBox
 
-from config.logger import log_info, log_warning, log_error
+from config.paths import CONFIG_FILE, asset_path
+from config.logger import log_info, log_warning
 from db.database_operations import update_poster_paths
+from ui.file_picker import choose_file, pick_start_directory
 
 
-def export_db(self):
-    log_info('Database Backup Initialized')
-    current_db = os.path.expanduser("~/.local/share/amdb/assets/movies.db")
-    current_post = os.path.expanduser("~/.local/share/amdb/assets/posters")
-    current_config = os.path.expanduser("~/.config/amdb/config.ini")
+BACKUP_FILTERS = (("Backup Files", "*.backup"), ("All Files", "*"))
+RECOVERY_DIR = Path(CONFIG_FILE).parent / "recovery"
 
-    # Create a temporary directory for backup
-    backup_dir = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    os.makedirs(backup_dir, exist_ok=True)
 
+def backup_name():
+    return f"AMDb_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.backup"
+
+
+def write_backup(config, destination):
+    destination = Path(destination)
+    with TemporaryDirectory(dir=destination.parent) as work:
+        snapshot = Path(work) / "movies.db"
+        archive = Path(work) / "archive.backup"
+        with closing(sqlite3.connect(asset_path("movies.db"))) as source, closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target)
+        posters = Path(asset_path("posters"))
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as backup:
+            backup.write(snapshot, "movies.db")
+            backup.writestr("posters/", "")
+            for item in posters.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    backup.write(item, Path("posters") / item.relative_to(posters))
+            version = config.get_config_option("Database", "version")
+            backup.writestr("config.ini", f"[Database]\nversion = {version}\n")
+        os.replace(archive, destination)
     try:
-        # Copy the database file to the temporary directory
-        shutil.copy(current_db, backup_dir)
-
-        # Copy the posters folder to the temporary directory
-        shutil.copytree(current_post, os.path.join(backup_dir, 'posters'))
-
-        # Suggested filename
-        suggested_filename = f"AMDb_{datetime.now().strftime('%Y%m%d_%H%M%S')}.backup"
-        suggested_filename = os.path.join(os.path.expanduser("~"), suggested_filename)
-
-        # Prompt the user to choose the backup file location with a suggested filename
-        options = QFileDialog.Options()
-        options |= QFileDialog.DontUseNativeDialog
-        zip_filename, _ = QFileDialog.getSaveFileName(self, "Save Backup File", suggested_filename,
-                                                      "Backup Files;;All Files (*)", options=options)
-
-        if zip_filename:
-            # Create a zip file containing the backup items
-            with zipfile.ZipFile(zip_filename, 'w') as backup_zip:
-                # Add the database file
-                backup_zip.write(os.path.join(backup_dir, os.path.basename(current_db)), 'movies.db')
-
-                # Add the posters folder
-                for root, dirs, files in os.walk(os.path.join(backup_dir, 'posters')):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        arcname = os.path.relpath(file_path, os.path.join(backup_dir, 'posters'))
-                        backup_zip.write(file_path, os.path.join('posters', arcname))
-
-                # Add the config file to the zip
-                backup_zip.write(current_config, 'config.ini')
-
-            log_info(f'Database Backup Completed: {zip_filename}')
-
-            # Inform the user about the completion
-            QMessageBox.information(self, "Backup Completed",
-                                    f"Database backup completed successfully. "
-                                    f"Backup file saved to:\n{zip_filename}")
-    except Exception as e:
-        log_warning(f"Database backup failed: {e}")
-        # Inform the user about the failure
-        QMessageBox.warning(self, "Backup Failed", f"Database backup failed. Error: {e}")
-    finally:
-        # Cleanup: Remove the temporary directory
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        config.set_config_option("Backup", "last_backup", str(destination))
+    except OSError as error:
+        log_warning("Could not remember backup location: %s", error)
+    log_info("Database backup completed: %s", destination)
 
 
-def import_db(self):
-    extraction_dir = ''
-    temp_backup = os.path.expanduser("~/.local/share/amdb/assets/movies_backup_temp.db")
-    log_info("Initializing database import")
-    options = QFileDialog.Options()
-    options |= QFileDialog.DontUseNativeDialog
-    import_filename, _ = QFileDialog.getOpenFileName(self, "Select Backup File", os.path.expanduser("~"),
-                                                     "Backup Files (*.backup);;All Files (*)", options=options)
+def export_db(parent):
+    config = parent.config_handler
+    suggested = Path(pick_start_directory(config, "backup_folder")) / backup_name()
+    filename = choose_file(parent, "Save Backup File", str(suggested), BACKUP_FILTERS, save=True)
+    if not filename:
+        return False
+    try:
+        write_backup(config, filename)
+    except (OSError, sqlite3.Error, zipfile.BadZipFile) as error:
+        QMessageBox.warning(parent, "Backup Failed", str(error))
+        return False
+    remember_backup_folder(config, filename)
+    QMessageBox.information(parent, "Backup Completed", f"Backup file saved to:\n{filename}")
+    return True
 
-    if import_filename:
+
+def remember_backup_folder(config, filename):
+    try:
+        config.set_config_option("Folders", "backup_folder", str(Path(filename).resolve().parent))
+    except OSError as error:
+        log_warning("Could not remember backup folder: %s", error)
+
+
+def automatic_backup(parent):
+    try:
+        RECOVERY_DIR.mkdir(parents=True, exist_ok=True)
+        write_backup(parent.config_handler, RECOVERY_DIR / backup_name())
+        return True
+    except (OSError, sqlite3.Error, zipfile.BadZipFile) as error:
+        QMessageBox.warning(parent, "Recovery backup failed", str(error))
+        return False
+
+
+def import_db(parent):
+    config = parent.config_handler
+    filename = choose_file(parent, "Select Backup File", pick_start_directory(config, "backup_folder"), BACKUP_FILTERS)
+    if not filename:
+        return False
+    try:
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            with zipfile.ZipFile(filename) as backup:
+                backup.extractall(folder)
+            imported_config = configparser.ConfigParser()
+            imported_config.read(folder / "config.ini")
+            version = imported_config.get("Database", "version", fallback="")
+            if version != config.get_config_option("Database", "version"):
+                raise ValueError(f"Incompatible backup version ({version or 'unknown'}).")
+
+            imported_db = folder / "movies.db"
+            with closing(sqlite3.connect(imported_db.as_uri() + "?mode=ro", uri=True)) as source:
+                source.execute("SELECT id FROM movies LIMIT 0")
+                auto = config.get_config_option("Backup", "before_replace", "False") == "True"
+                if auto:
+                    answer = QMessageBox.question(
+                        parent, "Replace catalogue?",
+                        "AMDb will create a recovery backup before replacing the current catalogue and posters.",
+                        QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+                    )
+                    if answer != QMessageBox.Yes or not automatic_backup(parent):
+                        return False
+                else:
+                    answer = QMessageBox.warning(
+                        parent, "Warning",
+                        "Importing will overwrite your current database and posters. Back up your existing data first?",
+                        QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes,
+                    )
+                    if answer == QMessageBox.Cancel or (answer == QMessageBox.Yes and not export_db(parent)):
+                        return False
+
+                restore_catalogue(source, folder / "posters")
+            update_poster_paths()
+        remember_backup_folder(config, filename)
+        log_info("Database import completed: %s", filename)
+        QMessageBox.information(parent, "Import Successful", "Database import completed successfully.", QMessageBox.Ok)
+        return True
+    except (OSError, sqlite3.Error, zipfile.BadZipFile, configparser.Error, ValueError) as error:
+        log_warning("Database import failed: %s", error)
+        QMessageBox.critical(parent, "Import Failed", str(error), QMessageBox.Ok)
+        return False
+
+
+def restore_catalogue(source, imported_posters):
+    posters = Path(asset_path("posters"))
+    with TemporaryDirectory(dir=posters.parent) as work:
+        new_posters = Path(work) / "new"
+        old_posters = Path(work) / "old"
+        if imported_posters.is_dir():
+            shutil.copytree(imported_posters, new_posters)
+        else:
+            new_posters.mkdir()
+        if posters.exists():
+            posters.rename(old_posters)
         try:
-            # Create a temporary directory for extraction
-            extraction_dir = f"import_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            os.makedirs(extraction_dir, exist_ok=True)
-
-            # Extract the contents of the backup file to the temporary directory
-            with zipfile.ZipFile(import_filename, 'r') as backup_zip:
-                backup_zip.extractall(extraction_dir)
-
-            # Check if the user wants to continue without backing up
-            response = QMessageBox.warning(self, "Warning",
-                                           "Importing will overwrite your current database and posters.\n"
-                                           "Do you want to back up your existing data before proceeding?",
-                                           QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-                                           QMessageBox.Yes)
-
-            if response == QMessageBox.Cancel:
-                log_info("Database import canceled by user")
-                return
-
-            if response == QMessageBox.Yes:
-                export_db(self)
-
-            # Import config file
-            config = configparser.ConfigParser()
-            config.read(os.path.join(extraction_dir, 'config.ini'))
-            cv = self.config_handler.get_config_option('Database', 'version')
-            iv = config['Database']['version']
-
-            # Check the version is the same as in current config
-            if cv == iv:
-                # Import config file
-                current_config = os.path.expanduser("~/.config/amdb/config.ini")
-                imported_config = os.path.join(extraction_dir, 'config.ini')
-                shutil.copy(imported_config, current_config)
-
-                # Import database file
-                current_db = os.path.expanduser("~/.local/share/amdb/assets/movies.db")
-                imported_db = os.path.join(extraction_dir, 'movies.db')
-                shutil.copy(imported_db, current_db)
-
-                # Import posters folder
-                imported_posters = os.path.join(extraction_dir, 'posters')
-                current_post = os.path.expanduser("~/.local/share/amdb/assets/posters")
-                shutil.rmtree(current_post, ignore_errors=True)
-                shutil.copytree(imported_posters, current_post)
-
-                # Update database entries for possible new posters folder
-                update_poster_paths()
-
-                log_info(f'Database Import Completed: {import_filename}')
-
-                # Display success message
-                QMessageBox.information(self, "Import Successful", "Database import completed successfully.",
-                                        QMessageBox.Ok)
-            else:
-                log_warning(f"Database import failed: Incompatible version ({iv})")
-                QMessageBox.critical(self, "Import Failed",
-                                     f"Error during database import: Incompatible version ({iv})",
-                                     QMessageBox.Ok)
-        except Exception as e:
-            log_warning(f"Import Failed\n"
-                        "Error during database import: {str(e)}")
-            # Display error message
-            QMessageBox.critical(self, "Import Failed", f"Error during database import: {str(e)}",
-                                 QMessageBox.Ok)
-
-        finally:
-            # Cleanup: Remove the temporary extraction directory
-            shutil.rmtree(extraction_dir, ignore_errors=True)
-            # Cleanup: Remove the temporary backup file if it exists
-            if os.path.exists(temp_backup):
-                os.remove(temp_backup)
+            new_posters.rename(posters)
+            with closing(sqlite3.connect(asset_path("movies.db"))) as target:
+                source.backup(target)
+        except (OSError, sqlite3.Error):
+            if posters.exists():
+                posters.rename(new_posters)
+            if old_posters.exists():
+                old_posters.rename(posters)
+            raise
